@@ -139,7 +139,7 @@ export const main = sdk.setupMain(async ({ effects }) =>
 
     const mounts = chainMounts(config.storage)
       .mountVolume({
-        volumeId: 'config',
+        volume: sdk.volumes.config,
         subpath: null,
         mountpoint: '/config',
         readonly: false,

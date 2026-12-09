@@ -113,7 +113,7 @@ export function chainMounts(storage: string) {
     readonly: false,
   }
   return storage === LOCAL_STORAGE_ID
-    ? mounts.mountVolume({ ...options, volumeId: 'chain' })
+    ? mounts.mountVolume({ ...options, volume: sdk.volumes.chain })
     : mounts.mountSharedVolume({ ...options, id: storage })
 }
 
