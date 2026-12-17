@@ -1,4 +1,8 @@
-import { LineSplitter, asObject } from './utils'
+import { asObject } from './utils'
+
+// Nimbus can round unfinished progress to 100%.
+const formatIncompletePercent = (percent: number) =>
+  Math.min(percent, 99.9).toFixed(1)
 
 export type SyncState =
   | 'synced'
@@ -48,8 +52,33 @@ export function consensusSlotProgress(value: unknown): {
     return null
   return {
     head,
-    percent: Math.min(99.9, (head / target) * 100).toFixed(1),
+    percent: formatIncompletePercent((head / target) * 100),
     remaining,
+  }
+}
+
+const HEAD_LAG_SLOTS = 2
+
+/** Holds a late-block reading only immediately after a verified synced sample. */
+export class SyncedHold {
+  private lastSynced: number | null = null
+
+  constructor(private readonly holdMs: number) {}
+
+  reset(): void {
+    this.lastSynced = null
+  }
+
+  apply(state: SyncState, status: unknown, now = performance.now()): SyncState {
+    const previous = this.lastSynced
+    this.lastSynced = state === 'synced' ? now : null
+    if (previous === null || now - previous > this.holdMs) return state
+    const atHead =
+      state === 'optimistic' ||
+      (state === 'syncing' &&
+        (consensusSlotProgress(status)?.remaining ?? Infinity) <=
+          HEAD_LAG_SLOTS)
+    return atHead ? 'synced' : state
   }
 }
 
@@ -119,7 +148,8 @@ function formatCompactEta(raw: string): string {
     if (n > 0 || parts.length > 0) parts.push(`${n}${unit}`)
     if (parts.length === 2) break
   }
-  return parts.length ? parts.join(' ') : raw
+  if (parts.length) return parts.join(' ')
+  return /\d/.test(raw) ? '<1m' : raw
 }
 
 function parseProgressDetail(
@@ -132,23 +162,18 @@ function parseProgressDetail(
   if (!match) return null
   return {
     eta: formatCompactEta(match[1]),
-    percent: Number(match[2]).toFixed(1),
+    percent: formatIncompletePercent(Number(match[2])),
     rate: Number(match[3]).toFixed(1),
   }
 }
 
 export class ConsensusLogTracker {
-  private lines = new LineSplitter()
   private latest: LogSyncSnapshot | null = null
   private updatedAt = 0
   private slot: number | null = null
   private epoch: number | null = null
   private finalizedEpoch: number | null = null
   private telemetryUpdatedAt = 0
-
-  feed(chunk: string | Buffer): void {
-    for (const line of this.lines.feed(chunk)) this.parseLine(line)
-  }
 
   current(now = Date.now()): LogSyncSnapshot | null {
     if (!this.latest || now - this.updatedAt > 120_000) return null
@@ -166,7 +191,7 @@ export class ConsensusLogTracker {
     }
   }
 
-  private parseLine(line: string): void {
+  feedLine(line: string): void {
     if (!line.includes('Slot start')) return
 
     const now = Date.now()
@@ -207,8 +232,12 @@ export class ConsensusLogTracker {
     }
   }
 
-  private classify(raw: string): LogSyncSnapshot | null {
-    if (raw === 'synced') return { stage: 'synced' }
+  private classify(status: string): LogSyncSnapshot | null {
+    const lightClient = status.indexOf(' - lc: ')
+    const raw = (lightClient < 0 ? status : status.slice(0, lightClient))
+      .replace(/ \[opt\]$/, '')
+      .trim()
+    if (raw === 'synced' || raw === '[finished]') return { stage: 'synced' }
     if (raw === 'pending') return { stage: 'pending' }
     if (raw.startsWith('[') || raw.includes('[initializing]'))
       return raw.startsWith('backfill:')
@@ -216,16 +245,21 @@ export class ConsensusLogTracker {
         : { stage: 'initializing' }
     if (raw.startsWith('backfill:')) {
       const rest = raw.slice('backfill:'.length).trim()
+      if (rest === '[finished]') return { stage: 'synced' }
       if (rest.startsWith('[') || rest.includes('calculation pending'))
         return { stage: 'backfill-preparing' }
       const detail = parseProgressDetail(rest)
-      return detail
+      return detail && Number(detail.rate) > 0
         ? { stage: 'backfill', ...detail }
         : { stage: 'backfill-preparing' }
     }
     if (raw.includes('calculation pending')) return { stage: 'calculating' }
     const detail = parseProgressDetail(raw)
-    return detail ? { stage: 'forward', ...detail } : null
+    if (!detail) return null
+    // A rate that rounds to 0.0 slots/s leaves no usable percentage or ETA.
+    return Number(detail.rate) > 0
+      ? { stage: 'forward', ...detail }
+      : { stage: 'calculating' }
   }
 }
 
